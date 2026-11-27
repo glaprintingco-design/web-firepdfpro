@@ -47,9 +47,7 @@ jobs:
             exit 0
           fi
 
-          dow=$(TZ=America/New_York date +%u)     # 1=lunes ... 7=domingo
           hour=$(TZ=America/New_York date +%-H)   # 0-23, sin cero a la izquierda
-          minute=$(TZ=America/New_York date +%-M)
 
           # 7 días por semana: solo se filtra por hora (07:00-19:59 NY).
           if [ "$hour" -ge 7 ] && [ "$hour" -lt 20 ]; then
@@ -57,11 +55,6 @@ jobs:
           else
             echo "Fuera de horario: se deja dormir la app."
             echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          # Un único disparo por semana (lunes ~07:0x NY) para el heartbeat.
-          if [ "$dow" -eq 1 ] && [ "$hour" -eq 7 ] && [ "$minute" -lt 10 ]; then
-            echo "weekly=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Ping a firepdfpro.com (Render + Supabase)
@@ -77,21 +70,40 @@ jobs:
             https://firepdfpro.com/api/db-ping
 
       # GitHub desactiva los workflows programados de un repo PÚBLICO tras 60 días
-      # sin actividad. Este commit semanal reinicia ese contador para que el ping
+      # sin actividad. Este commit periódico reinicia ese contador para que el ping
       # no se apague solo. Si prefieres no tener commits automáticos, borra estos
-      # dos pasos y `permissions: contents: write`: el ping sigue funcionando, pero
+      # tres pasos y `permissions: contents: write`: el ping sigue funcionando, pero
       # cada ~60 días GitHub te mandará un email para reactivarlo a mano.
+      #
+      # 2026-11-27: antes el heartbeat solo se disparaba si una ejecución caía el
+      # lunes entre 07:00 y 07:09 NY. GitHub descarta la mayoría de los `schedule`
+      # (mediana real ~2,5 h entre ejecuciones), así que esa ventana de 10 min no se
+      # cumplió nunca, no hubo commits y el workflow quedó desactivado el 2026-10-30.
+      # Ahora decide por ANTIGÜEDAD: cualquier ejecución (a cualquier hora) mira el
+      # último commit del repo y, si tiene 6 días o más, hace el heartbeat.
+      - name: ¿Toca heartbeat? (último commit con 6+ días)
+        id: hb
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/commits?per_page=1" --jq '.[0].commit.committer.date')
+          age_days=$(( ( $(date -u +%s) - $(date -u -d "$last" +%s) ) / 86400 ))
+          echo "Último commit: $last (hace $age_days días)"
+          if [ "$age_days" -ge 6 ]; then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout (solo para el heartbeat)
-        if: steps.gate.outputs.weekly == 'true'
+        if: steps.hb.outputs.due == 'true'
         uses: actions/checkout@v4
 
-      - name: Heartbeat semanal
-        if: steps.gate.outputs.weekly == 'true'
+      - name: Heartbeat
+        if: steps.hb.outputs.due == 'true'
         run: |
           mkdir -p .github
           date -u '+%Y-%m-%dT%H:%M:%SZ' > .github/keepalive-heartbeat.txt
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add .github/keepalive-heartbeat.txt
-          git commit -m 'chore: heartbeat semanal (mantiene activo el cron de keepalive)'
+          git commit -m 'chore: heartbeat (mantiene activo el cron de keepalive)'
           git push
